@@ -61,6 +61,24 @@ ambiguous or as a mode the thermostat does not offer, held back by the budget â€
 recorded in a bounded trace and published as a thermostat attribute, which is what
 the widget displays.
 
+### Changes made while Home Assistant was not running
+
+A setpoint changed on the equipment while Home Assistant was stopped is not a
+state change Home Assistant can observe: the equipment simply reports the new value
+when it comes back. Without help, the thermostat would restore its own setpoint
+and send it, overwriting the change.
+
+When the switch is on, the plugin therefore compares, once at startup and before
+the thermostat sends anything, the setpoint each equipment reports with the one
+the thermostat had sent before the shutdown (read from the state Home Assistant
+stored for the thermostat). A different value is adopted as a manual gesture, like
+a live change. It is not adopted when the thermostat or the equipment is off,
+before or now, when an equipment is unavailable or not initialized yet, when the
+difference is within the ambiguity tolerance, when the value is outside the
+thermostat bounds, when several equipments moved to different values, or when the
+budget is exhausted. An equipment still holding the value it was sent shows no
+change, so a cached or restored device state is never adopted.
+
 ## Installation
 
 ### HACS

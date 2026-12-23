@@ -85,6 +85,35 @@ REASON_STALE_INTENTION = "intention_changed"
 REASON_REPLACED = "replaced"
 REASON_POLICY_DISABLED = "policy_disabled"
 REASON_APPLY_FAILED = "application_failed"
+#: A setpoint changed on the device while Home Assistant was not running.
+REASON_CHANGED_WHILE_OFFLINE = "changed_while_offline"
+#: Several equipments changed to different setpoints while offline.
+REASON_OFFLINE_DISAGREEMENT = "offline_changes_disagree"
+
+#: Attributes of the thermostat's stored state naming the setpoint the core sent
+#: to its equipments before the shutdown, in order of preference. The regulated
+#: target is what the devices actually received when self-regulation is on.
+_STORED_SENT_SETPOINT_ATTRIBUTES = ("regulated_target_temperature", "temperature")
+
+
+def _last_stored_state(hass: Any, entity_id: str | None) -> Any:
+    """Return the state stored for ``entity_id`` by the previous run, if any.
+
+    Home Assistant keeps the states dumped at shutdown in its restore-state
+    cache; it is read here rather than through the thermostat so the plugin
+    depends on nothing private of the core. Any failure means "unknown".
+    """
+    if not entity_id:
+        return None
+    try:
+        from homeassistant.helpers.restore_state import (  # pylint: disable=import-outside-toplevel
+            async_get as restore_async_get,
+        )
+
+        stored = restore_async_get(hass).last_states.get(entity_id)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return None if stored is None else getattr(stored, "state", None)
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -233,6 +262,10 @@ class FollowManager:
         #: not schedule one refresh each: the core's refresh is idempotent, but
         #: asking once per boolean field of a report would still be wasteful.
         self._refresh_scheduled = False
+        #: Whether the startup reconciliation already ran. It runs once, on the
+        #: first state refresh of the core's startup, before the core pushes its
+        #: restored setpoint to the equipments.
+        self._startup_reconciled = False
         #: Token of the timer restoring the budget after a period without an
         #: induced command. ``None`` when the reset is disabled or unarmed.
         self._budget_reset_cancel: CALLBACK_TYPE | None = None
@@ -306,8 +339,131 @@ class FollowManager:
         self._configured = False
 
     async def refresh_state(self) -> bool:
-        """Return False: the policy has no state to refresh on the core's cycle."""
+        """Run the startup reconciliation once, then report no state of its own.
+
+        The core refreshes every manager at the end of its startup, right
+        before it pushes the restored setpoint to the equipments. That is the
+        only moment a setpoint changed on the device while Home Assistant was
+        down can still be adopted instead of being overwritten.
+        """
+        # The per-cycle refresh can run before the thermostat is ready: the
+        # reconciliation waits for the first refresh of a ready thermostat.
+        if not self._startup_reconciled and getattr(self._thermostat, "is_ready", True):
+            self._startup_reconciled = True
+            try:
+                await self._async_reconcile_at_startup()
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception(
+                    "%s - follow startup reconciliation failed; the thermostat keeps its restored setpoint",
+                    self._thermostat,
+                )
         return False
+
+    async def _async_reconcile_at_startup(self) -> None:
+        """Adopt a setpoint changed on the equipment while Home Assistant was down.
+
+        The reference is the setpoint the core had sent before the shutdown, read
+        from the thermostat's stored state. An equipment still holding it shows
+        no change (a cached or restored device state included), so only a value
+        that really moved while offline is adopted, as a manual gesture. Every
+        rule of a live change applies, and the reconciliation is more
+        conservative on top: every equipment must be initialized and available,
+        the thermostat and the device must be heating or cooling (not ``off``)
+        before and now, and all the equipments that moved must agree.
+        """
+        if not self.enabled or not self._accepts_demands():
+            return
+        if self._budget.exhausted:
+            return
+
+        stored = _last_stored_state(
+            self._hass, getattr(self._thermostat, "entity_id", None)
+        )
+        if stored is None:
+            return
+        if _as_mode(getattr(stored, "state", None)) in (None, "off"):
+            return
+        attributes = getattr(stored, "attributes", None) or {}
+        reference = None
+        for attribute in _STORED_SENT_SETPOINT_ATTRIBUTES:
+            reference = _as_float(attributes.get(attribute))
+            if reference is not None:
+                break
+        if reference is None:
+            return
+
+        if _as_mode(getattr(self._thermostat, "requested_hvac_mode", None)) in (None, "off"):
+            return
+
+        diagnostics = tuple(getattr(self._thermostat, "underlying_diagnostics", ()) or ())
+        if not diagnostics:
+            return
+
+        changed: dict[str, float] = {}
+        for diagnostic in diagnostics:
+            if not getattr(diagnostic, "is_initialized", False) or not getattr(
+                diagnostic, "is_available", False
+            ):
+                return
+            if _as_mode(getattr(diagnostic, "observed_hvac_mode", None)) in (None, "off"):
+                return
+            value = _as_float(getattr(diagnostic, "observed_target_temperature", None))
+            if value is None:
+                return
+            step = _as_float(getattr(diagnostic, "target_temperature_step", None))
+            if step is None or step <= 0:
+                step = _as_float(getattr(self._thermostat, "target_temperature_step", None)) or 0.0
+            ratio = int(self._values.get(CONF_AMBIGUITY_STEP_RATIO, 0) or 0)
+            if abs(value - reference) <= max(ratio * step, 1e-6):
+                continue
+            changed[diagnostic.entity_id] = value
+
+        if not changed:
+            return
+        values = set(changed.values())
+        equipment = next(iter(changed))
+        if len(values) != 1:
+            self._record(
+                VERDICT_IGNORED,
+                equipment=equipment,
+                value=sorted(values),
+                reason=REASON_OFFLINE_DISAGREEMENT,
+            )
+            return
+        value = values.pop()
+
+        minimum = _as_float(getattr(self._thermostat, "min_temp", None))
+        maximum = _as_float(getattr(self._thermostat, "max_temp", None))
+        if (minimum is not None and value < minimum) or (
+            maximum is not None and value > maximum
+        ):
+            self._record(
+                VERDICT_OUT_OF_BOUNDS,
+                equipment=equipment,
+                value=value,
+                reason="outside_thermostat_bounds",
+            )
+            return
+
+        _LOGGER.info(
+            "%s - %s changed from %s to %s while Home Assistant was offline: adopting it",
+            self._thermostat,
+            equipment,
+            reference,
+            value,
+        )
+        await self._async_submit(
+            ExternalDemand(
+                origin=DEMAND_ORIGIN,
+                target_temperature=value,
+                as_manual_gesture=True,
+                echo_of_device_state=True,
+                expected_revision=self._intention_revision(),
+                monotonic=None,
+            ),
+            equipment=equipment,
+            value=value,
+        )
 
     def restore_state(self, old_state: Any) -> None:
         """Restore nothing: the budget and the candidate are runtime state.
